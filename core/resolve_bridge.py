@@ -1,0 +1,625 @@
+"""
+CurveFlow — core/resolve_bridge.py
+Bridge to DaVinci Resolve's Fusion scripting API.
+Handles connecting to Resolve, reading keyframes from selected tools,
+and writing bezier curve presets onto splines.
+
+KEY API NOTES:
+─────────────
+- BezierSpline: Used for 1D parameters (Size, Blend, Angle, etc.)
+  GetKeyFrames() returns: {frame: {1: value, 'RH': {1: dt, 2: dv}, 'LH': {1: dt, 2: dv}}}
+  OR simpler: {frame: value} when no handles are set (linear keys).
+
+- PolyPath: Used for 2D point parameters (Center, Pivot).
+  These are DISPLACEMENT splines (0→1 along a path). They work differently —
+  the spline controls timing along the path, not the path shape itself.
+  We handle these by reading the underlying displacement BezierSpline.
+
+- To get the actual spline modifier tool from an Input:
+  spline_tool = input.GetConnectedOutput().GetTool()
+
+- Python dicts from Lua tables use 1-based integer keys.
+"""
+
+from __future__ import annotations
+import sys
+import os
+import time
+from dataclasses import dataclass
+from typing import List, Dict, Optional, Tuple, Any
+from pprint import pformat
+
+from .curve import CurvePreset, map_curve_to_keyframes
+
+
+# ── Connection ───────────────────────────────────────────────
+
+def _setup_resolve_path():
+    """Add Resolve scripting modules to sys.path if not already there."""
+    paths_to_try = []
+    if sys.platform == "win32":
+        api = os.environ.get(
+            "RESOLVE_SCRIPT_API",
+            r"C:\ProgramData\Blackmagic Design\DaVinci Resolve\Support\Developer\Scripting"
+        )
+        paths_to_try.append(os.path.join(api, "Modules"))
+    elif sys.platform == "darwin":
+        api = os.environ.get(
+            "RESOLVE_SCRIPT_API",
+            "/Library/Application Support/Blackmagic Design/DaVinci Resolve/Developer/Scripting"
+        )
+        paths_to_try.append(os.path.join(api, "Modules"))
+    else:
+        api = os.environ.get("RESOLVE_SCRIPT_API", "/opt/resolve/Developer/Scripting")
+        paths_to_try.append(os.path.join(api, "Modules"))
+
+    for p in paths_to_try:
+        if p not in sys.path:
+            sys.path.insert(0, p)
+
+
+def connect_to_resolve():
+    """Connect to a running DaVinci Resolve instance.
+    Returns (resolve, fusion) or raises ConnectionError."""
+    _setup_resolve_path()
+    try:
+        import DaVinciResolveScript as dvr_script
+    except ImportError:
+        raise ConnectionError(
+            "Cannot import DaVinciResolveScript. "
+            "Make sure DaVinci Resolve is installed and RESOLVE_SCRIPT_API is set."
+        )
+    resolve = dvr_script.scriptapp("Resolve")
+    if resolve is None:
+        raise ConnectionError(
+            "Cannot connect to DaVinci Resolve. Make sure it is running "
+            "and scripting is enabled (Preferences > System > General > "
+            "External scripting using: Local)."
+        )
+    fusion = resolve.Fusion()
+    if fusion is None:
+        raise ConnectionError("Connected to Resolve but cannot access Fusion.")
+    return resolve, fusion
+
+
+def get_current_comp(fusion):
+    """Get the currently open Fusion composition."""
+    comp = fusion.GetCurrentComp()
+    if comp is None:
+        raise RuntimeError("No Fusion composition is currently open. "
+                           "Open a clip in the Fusion page first.")
+    return comp
+
+
+# ── Keyframe data structures ────────────────────────────────
+
+@dataclass
+class KeyframeData:
+    """Parsed keyframe with time, value, and optional handles."""
+    time: float
+    value: float
+    lh: Optional[Tuple[float, float]] = None  # (time_offset, val_offset)
+    rh: Optional[Tuple[float, float]] = None  # (time_offset, val_offset)
+
+
+@dataclass
+class SplineInfo:
+    """A single animated parameter's spline data."""
+    tool_name: str
+    input_name: str
+    input_id: str        # the actual input ID string for reconnection
+    input_ref: Any       # the Fusion Input object
+    spline_tool: Any     # the BezierSpline/PolyPath tool object
+    keyframes: List[KeyframeData]
+    spline_type: str     # "BezierSpline" or "PolyPath"
+    raw_kf_data: dict    # raw GetKeyFrames() output for debugging
+
+
+# ── Reading keyframes ────────────────────────────────────────
+
+def _parse_bezier_keyframes(kf_dict: dict) -> List[KeyframeData]:
+    """Parse a BezierSpline's GetKeyFrames() output.
+
+    Fusion can return two formats:
+      Simple:  {0.0: 0.5, 30.0: 1.0}           — linear keys, no handles
+      Full:    {0.0: {1: 0.5, 'RH': {1: dt, 2: dv}}, ...}  — with handles
+    """
+    keyframes = []
+    for frame_time in sorted(kf_dict.keys()):
+        kf_data = kf_dict[frame_time]
+
+        if isinstance(kf_data, dict):
+            value = kf_data.get(1, 0.0)
+            lh_raw = kf_data.get("LH", None)
+            rh_raw = kf_data.get("RH", None)
+            lh = (lh_raw[1], lh_raw[2]) if lh_raw and 1 in lh_raw and 2 in lh_raw else None
+            rh = (rh_raw[1], rh_raw[2]) if rh_raw and 1 in rh_raw and 2 in rh_raw else None
+        else:
+            value = float(kf_data)
+            lh = None
+            rh = None
+
+        keyframes.append(KeyframeData(
+            time=float(frame_time),
+            value=value,
+            lh=lh,
+            rh=rh,
+        ))
+    return keyframes
+
+
+def get_animated_inputs(comp, debug: bool = False) -> List[SplineInfo]:
+    """Find all animated inputs on the currently selected tool(s).
+
+    For PolyPath (Center/Pivot): we look for the child displacement
+    BezierSpline that controls timing along the path.
+    """
+    tools = comp.GetToolList(True)  # selected only
+    if not tools:
+        raise RuntimeError("No tools selected in Fusion. Select a tool first.")
+
+    splines = []
+
+    for idx, tool in tools.items():
+        tool_name = tool.GetAttrs("TOOLS_Name")
+        inputs = tool.GetInputList()
+
+        for inp_idx, inp in inputs.items():
+            connected = inp.GetConnectedOutput()
+            if connected is None:
+                continue
+
+            spline_tool = connected.GetTool()
+            if spline_tool is None:
+                continue
+
+            reg_id = spline_tool.GetAttrs("TOOLS_RegID")
+
+            if debug:
+                print(f"  [DEBUG] {tool_name}.{inp.Name} connected to {reg_id}")
+
+            if reg_id == "BezierSpline":
+                kf_dict = spline_tool.GetKeyFrames()
+                if not kf_dict:
+                    continue
+
+                if debug:
+                    print(f"    Raw keyframes: {pformat(kf_dict)}")
+
+                keyframes = _parse_bezier_keyframes(kf_dict)
+                if len(keyframes) < 2:
+                    continue
+
+                inp_name = getattr(inp, 'Name', str(inp_idx))
+                inp_id = inp.ID if hasattr(inp, 'ID') else inp_name
+
+                splines.append(SplineInfo(
+                    tool_name=tool_name,
+                    input_name=inp_name,
+                    input_id=inp_id,
+                    input_ref=inp,
+                    spline_tool=spline_tool,
+                    keyframes=keyframes,
+                    spline_type="BezierSpline",
+                    raw_kf_data=kf_dict,
+                ))
+
+            elif reg_id == "PolyPath":
+                if debug:
+                    print(f"    PolyPath found — looking for Displacement child...")
+
+                pp_inputs = spline_tool.GetInputList()
+                disp_spline = None
+                for pp_inp_idx, pp_inp in pp_inputs.items():
+                    pp_inp_name = getattr(pp_inp, 'Name', '')
+                    pp_inp_id = getattr(pp_inp, 'ID', '')
+                    if debug:
+                        print(f"      PolyPath input: {pp_inp_name} (ID: {pp_inp_id})")
+                    if pp_inp_id == "Displacement" or pp_inp_name == "Displacement":
+                        pp_connected = pp_inp.GetConnectedOutput()
+                        if pp_connected:
+                            disp_spline = pp_connected.GetTool()
+                            if debug:
+                                disp_type = disp_spline.GetAttrs("TOOLS_RegID") if disp_spline else "?"
+                                print(f"      → Displacement connected to: {disp_type}")
+
+                if disp_spline is None:
+                    if debug:
+                        print(f"      No Displacement BezierSpline found, skipping.")
+                    continue
+
+                disp_reg = disp_spline.GetAttrs("TOOLS_RegID")
+                if disp_reg != "BezierSpline":
+                    if debug:
+                        print(f"      Displacement is {disp_reg}, not BezierSpline, skipping.")
+                    continue
+
+                kf_dict = disp_spline.GetKeyFrames()
+                if not kf_dict:
+                    continue
+
+                if debug:
+                    print(f"      Displacement keyframes: {pformat(kf_dict)}")
+
+                keyframes = _parse_bezier_keyframes(kf_dict)
+                if len(keyframes) < 2:
+                    continue
+
+                inp_name = getattr(inp, 'Name', str(inp_idx))
+                inp_id = inp.ID if hasattr(inp, 'ID') else inp_name
+
+                splines.append(SplineInfo(
+                    tool_name=tool_name,
+                    input_name=f"{inp_name} (displacement)",
+                    input_id=inp_id,
+                    input_ref=inp,
+                    spline_tool=disp_spline,
+                    keyframes=keyframes,
+                    spline_type="PolyPath",
+                    raw_kf_data=kf_dict,
+                ))
+
+    return splines
+
+
+# ── Finding keyframe pairs ───────────────────────────────────
+
+def find_pair_at_time(keyframes: List[KeyframeData], current_time: float) -> Optional[Tuple[int, int]]:
+    """Find the keyframe pair that surrounds the given time.
+
+    Returns (i_start, i_end) indices, or None if the time is
+    outside the keyframe range.
+
+    If the playhead is exactly on a keyframe:
+      - If it's the first keyframe, return (0, 1)
+      - If it's the last keyframe, return (n-2, n-1)
+      - Otherwise, return the pair BEFORE the playhead (i-1, i)
+        so the user can see the result of the curve they just shaped.
+    """
+    if len(keyframes) < 2:
+        return None
+
+    # Before first keyframe or after last
+    if current_time < keyframes[0].time - 0.5:
+        return None
+    if current_time > keyframes[-1].time + 0.5:
+        return None
+
+    # Find which pair the playhead is in
+    for i in range(len(keyframes) - 1):
+        t_start = keyframes[i].time
+        t_end = keyframes[i + 1].time
+
+        # Playhead is between this pair (inclusive)
+        if t_start - 0.5 <= current_time <= t_end + 0.5:
+            return (i, i + 1)
+
+    # Fallback: last pair
+    return (len(keyframes) - 2, len(keyframes) - 1)
+
+
+def find_all_pairs(keyframes: List[KeyframeData]) -> List[Tuple[int, int]]:
+    """Return all consecutive keyframe pair indices."""
+    return [(i, i + 1) for i in range(len(keyframes) - 1)]
+
+
+# ── Applying curves ──────────────────────────────────────────
+
+def apply_preset_to_pair(
+    comp,
+    spline_info: SplineInfo,
+    preset: CurvePreset,
+    i_start: int,
+    i_end: int,
+    debug: bool = False,
+):
+    """Apply a curve preset to a pair of keyframes on a spline.
+
+    Strategy: Use SetKeyFrames() to rewrite the ENTIRE spline at once.
+    The individual spline[time] = {...} syntax only works for creating
+    new keyframes — it silently ignores handle updates on existing keys.
+    SetKeyFrames() replaces the full keyframe table including handles.
+    """
+    kfs = spline_info.keyframes
+    if i_start < 0 or i_end >= len(kfs) or i_start >= i_end:
+        raise ValueError(f"Invalid keyframe indices: {i_start}, {i_end}")
+
+    kf_start = kfs[i_start]
+    kf_end = kfs[i_end]
+
+    handles = map_curve_to_keyframes(
+        preset,
+        start_time=kf_start.time,
+        end_time=kf_end.time,
+        start_value=kf_start.value,
+        end_value=kf_end.value,
+    )
+
+    if debug:
+        print(f"    Applying to frames {kf_start.time}→{kf_end.time}, "
+              f"values {kf_start.value}→{kf_end.value}")
+        print(f"    Start RH: dt={handles['start_rh'][0]:.3f}, dv={handles['start_rh'][1]:.6f}")
+        print(f"    End   LH: dt={handles['end_lh'][0]:.3f}, dv={handles['end_lh'][1]:.6f}")
+
+    # Build the complete keyframe table from raw data, then modify handles
+    raw = dict(spline_info.raw_kf_data)
+    new_table = {}
+
+    for frame_time, kf_data in raw.items():
+        if isinstance(kf_data, dict):
+            entry = dict(kf_data)
+        else:
+            entry = {1: float(kf_data)}
+
+        ft = float(frame_time)
+
+        # Update right handle of start keyframe
+        if abs(ft - kf_start.time) < 0.001:
+            rh_t, rh_v = handles["start_rh"]
+            entry["RH"] = {1: rh_t, 2: rh_v}
+
+        # Update left handle of end keyframe
+        if abs(ft - kf_end.time) < 0.001:
+            lh_t, lh_v = handles["end_lh"]
+            entry["LH"] = {1: lh_t, 2: lh_v}
+
+        new_table[ft] = entry
+
+    if debug:
+        print(f"    New table: {pformat(new_table)}")
+
+    spline_info.spline_tool.SetKeyFrames(new_table)
+
+
+def apply_preset_to_spline(
+    comp,
+    spline_info: SplineInfo,
+    preset: CurvePreset,
+    pairs: List[Tuple[int, int]],
+    debug: bool = False,
+):
+    """Apply a curve preset to one or more keyframe pairs on a spline.
+
+    Builds a single new keyframe table with all modified handles,
+    then writes it in one SetKeyFrames() call.
+    """
+    kfs = spline_info.keyframes
+
+    # Start with a copy of the raw keyframe table
+    raw = dict(spline_info.raw_kf_data)
+    new_table = {}
+    for frame_time, kf_data in raw.items():
+        if isinstance(kf_data, dict):
+            new_table[float(frame_time)] = dict(kf_data)
+        else:
+            new_table[float(frame_time)] = {1: float(kf_data)}
+
+    # Apply preset to each pair
+    for i_start, i_end in pairs:
+        if i_start < 0 or i_end >= len(kfs) or i_start >= i_end:
+            continue
+
+        kf_start = kfs[i_start]
+        kf_end = kfs[i_end]
+
+        handles = map_curve_to_keyframes(
+            preset,
+            start_time=kf_start.time,
+            end_time=kf_end.time,
+            start_value=kf_start.value,
+            end_value=kf_end.value,
+        )
+
+        if debug:
+            print(f"    Pair {kf_start.time}→{kf_end.time}: "
+                  f"RH=({handles['start_rh'][0]:.2f}, {handles['start_rh'][1]:.4f})  "
+                  f"LH=({handles['end_lh'][0]:.2f}, {handles['end_lh'][1]:.4f})")
+
+        for ft in new_table:
+            if abs(ft - kf_start.time) < 0.001:
+                rh_t, rh_v = handles["start_rh"]
+                new_table[ft]["RH"] = {1: rh_t, 2: rh_v}
+            if abs(ft - kf_end.time) < 0.001:
+                lh_t, lh_v = handles["end_lh"]
+                new_table[ft]["LH"] = {1: lh_t, 2: lh_v}
+
+    if debug:
+        print(f"    Writing full table: {pformat(new_table)}")
+
+    spline_info.spline_tool.SetKeyFrames(new_table)
+
+
+def apply_preset_to_multiple_splines(
+    comp,
+    splines: List[SplineInfo],
+    preset: CurvePreset,
+    mode: str = "playhead",
+    debug: bool = False,
+):
+    """Apply a preset to splines based on the selected mode.
+
+    Modes:
+      "playhead" — only the keyframe pair surrounding the playhead
+      "all"      — every consecutive keyframe pair
+    """
+    current_time = comp.CurrentTime
+
+    comp.Lock()
+    try:
+        for sp in splines:
+            if debug:
+                print(f"  Applying to {sp.tool_name}.{sp.input_name} ({sp.spline_type})")
+
+            if mode == "all":
+                pairs = find_all_pairs(sp.keyframes)
+            else:
+                # Default: playhead mode
+                pair = find_pair_at_time(sp.keyframes, current_time)
+                if pair is None:
+                    if debug:
+                        print(f"    Playhead at {current_time} is outside keyframe range, skipping")
+                    continue
+                pairs = [pair]
+
+            if debug:
+                print(f"    Mode={mode}, pairs={pairs}, playhead={current_time}")
+
+            apply_preset_to_spline(comp, sp, preset, pairs, debug=debug)
+    finally:
+        comp.Unlock()
+
+
+# ── Debug / introspection ────────────────────────────────────
+
+def dump_tool_inputs(comp):
+    """Debug helper: print ALL inputs on selected tools and their connection status."""
+    tools = comp.GetToolList(True)
+    if not tools:
+        print("  No tools selected.")
+        return
+
+    for idx, tool in tools.items():
+        tool_name = tool.GetAttrs("TOOLS_Name")
+        reg_id = tool.GetAttrs("TOOLS_RegID")
+        print(f"\n  Tool: {tool_name} (type: {reg_id})")
+        print(f"  {'─' * 50}")
+
+        inputs = tool.GetInputList()
+        for inp_idx, inp in inputs.items():
+            inp_name = getattr(inp, 'Name', '?')
+            inp_id = getattr(inp, 'ID', '?')
+            connected = inp.GetConnectedOutput()
+            if connected:
+                mod_tool = connected.GetTool()
+                mod_type = mod_tool.GetAttrs("TOOLS_RegID") if mod_tool else "?"
+                kfs = mod_tool.GetKeyFrames() if mod_tool else {}
+                n_kf = len(kfs) if kfs else 0
+                print(f"    [{inp_idx}] {inp_name} (ID: {inp_id}) → {mod_type} ({n_kf} keyframes)")
+                if kfs and n_kf <= 10:
+                    for k, v in sorted(kfs.items()):
+                        print(f"          frame {k}: {v}")
+            else:
+                pass
+
+
+# ── High-level wrapper ───────────────────────────────────────
+
+class ResolveBridge:
+    """High-level wrapper managing the Resolve connection and operations."""
+
+    def __init__(self):
+        self.resolve = None
+        self.fusion = None
+        self.comp = None
+        self._last_apply_time: float = 0.0
+        self._reselect_timeout: float = 15.0
+        self._cached_splines: List[SplineInfo] = []
+        self.debug: bool = False
+        self.apply_mode: str = "playhead"  # "playhead" or "all"
+
+    def connect(self) -> bool:
+        try:
+            self.resolve, self.fusion = connect_to_resolve()
+            return True
+        except ConnectionError:
+            return False
+
+    @property
+    def is_connected(self) -> bool:
+        return self.resolve is not None and self.fusion is not None
+
+    def refresh_comp(self):
+        if not self.is_connected:
+            raise RuntimeError("Not connected to Resolve.")
+        self.comp = get_current_comp(self.fusion)
+
+    def get_selected_splines(self) -> List[SplineInfo]:
+        self.refresh_comp()
+        self._cached_splines = get_animated_inputs(self.comp, debug=self.debug)
+        self._last_apply_time = time.time()
+        return self._cached_splines
+
+    def dump_selected(self):
+        """Debug: dump all inputs on selected tools."""
+        self.refresh_comp()
+        dump_tool_inputs(self.comp)
+
+    @property
+    def can_apply_without_reselect(self) -> bool:
+        if not self._cached_splines:
+            return False
+        return (time.time() - self._last_apply_time) < self._reselect_timeout
+
+    @property
+    def reselect_time_remaining(self) -> float:
+        if not self._cached_splines:
+            return 0.0
+        return max(0.0, self._reselect_timeout - (time.time() - self._last_apply_time))
+
+    def _refresh_spline_data(self):
+        """Re-read keyframe data from Resolve for all cached splines.
+        Keeps the same spline references but updates keyframe values
+        so we never write stale handle data."""
+        for sp in self._cached_splines:
+            kf_dict = sp.spline_tool.GetKeyFrames()
+            if kf_dict:
+                sp.raw_kf_data = kf_dict
+                sp.keyframes = _parse_bezier_keyframes(kf_dict)
+
+    def _refresh_spline_data(self):
+        """Re-read keyframe data from Resolve for all cached splines.
+        Keeps the same spline references but updates keyframe values
+        so we never write stale handle data."""
+        for sp in self._cached_splines:
+            kf_dict = sp.spline_tool.GetKeyFrames()
+            if kf_dict:
+                sp.raw_kf_data = kf_dict
+                sp.keyframes = _parse_bezier_keyframes(kf_dict)
+
+    def apply_preset(self, preset: CurvePreset) -> bool:
+        """Apply a preset using the current apply_mode.
+
+        Re-reads keyframe data fresh each time so handles
+        are never stale, even within the 15-second reselect window.
+        """
+        if not self.is_connected or not self._cached_splines:
+            return False
+        try:
+            self.refresh_comp()
+            self._refresh_spline_data()
+            apply_preset_to_multiple_splines(
+                self.comp, self._cached_splines, preset,
+                mode=self.apply_mode, debug=self.debug
+            )
+            self._last_apply_time = time.time()
+            return True
+        except Exception as e:
+            print(f"[CurveFlow] Error applying preset: {e}")
+            import traceback; traceback.print_exc()
+            return False
+
+    def apply_to_pair(
+        self, preset: CurvePreset, spline_idx: int, kf_start: int, kf_end: int
+    ) -> bool:
+        """Apply preset to a specific keyframe pair on a specific spline."""
+        if not self.is_connected or not self._cached_splines:
+            return False
+        if spline_idx >= len(self._cached_splines):
+            return False
+        try:
+            self.refresh_comp()
+            sp = self._cached_splines[spline_idx]
+            comp_locked = self.comp
+            comp_locked.Lock()
+            try:
+                apply_preset_to_pair(
+                    comp_locked, sp, preset, kf_start, kf_end, debug=self.debug
+                )
+            finally:
+                comp_locked.Unlock()
+            self._last_apply_time = time.time()
+            return True
+        except Exception as e:
+            print(f"[CurveFlow] Error applying to pair: {e}")
+            import traceback; traceback.print_exc()
+            return False

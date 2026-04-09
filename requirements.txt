@@ -1,0 +1,7 @@
+# CurveFlow — Dependencies
+PySide6>=6.5.0              # Qt GUI framework (cross-platform)
+pynput>=1.7.6               # Global hotkeys (Ctrl+B)
+pyobjc-framework-Cocoa; sys_platform == "darwin"   # macOS: float over full-screen apps
+
+# Note: DaVinciResolveScript is provided by Resolve itself,
+# not installed via pip. Make sure RESOLVE_SCRIPT_API env var is set.
