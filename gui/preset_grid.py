@@ -119,7 +119,7 @@ class PresetGridPanel(QWidget):
     def __init__(self, library: PresetLibrary, parent=None):
         super().__init__(parent)
         self.library = library
-        self._cols = 2
+        self._cols = 3
         self._thumbnails = []
 
         layout = QVBoxLayout(self)
@@ -132,7 +132,7 @@ class PresetGridPanel(QWidget):
         top_bar.addWidget(QLabel("Grid:"))
         self._grid_combo = QComboBox()
         self._grid_combo.addItems(["2 col", "3 col", "1 col"])
-        self._grid_combo.setCurrentIndex(0)
+        self._grid_combo.setCurrentIndex(1)
         self._grid_combo.currentIndexChanged.connect(self._on_grid_changed)
         self._grid_combo.setFixedWidth(60)
         top_bar.addWidget(self._grid_combo)

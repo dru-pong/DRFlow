@@ -25,9 +25,9 @@ class MainWindow(QMainWindow):
     def __init__(self):
         super().__init__()
         self.setWindowTitle("CurveFlow")
-        self.setMinimumSize(220, 400)
-        self.resize(280, 580)
-        self.setMaximumWidth(360)
+        self.setMinimumSize(220, 280)
+        self.resize(300, 400)
+        self.setMaximumWidth(400)
 
         # Core state
         self.bridge = ResolveBridge()
@@ -79,6 +79,9 @@ class MainWindow(QMainWindow):
         # Connect to Resolve
         self._try_connect()
 
+        # Start in editor view
+        self._set_view("editor")
+
     # ── Toolbar ──────────────────────────────────────────────
 
     def _build_toolbar(self):
@@ -92,7 +95,6 @@ class MainWindow(QMainWindow):
 
         self._act_tandem = QAction("Both", self)
         self._act_tandem.setCheckable(True)
-        self._act_tandem.setChecked(True)
         self._act_tandem.triggered.connect(lambda: self._set_view("tandem"))
         view_group.addAction(self._act_tandem)
 
@@ -103,6 +105,7 @@ class MainWindow(QMainWindow):
 
         self._act_editor = QAction("Edit", self)
         self._act_editor.setCheckable(True)
+        self._act_editor.setChecked(True)
         self._act_editor.triggered.connect(lambda: self._set_view("editor"))
         view_group.addAction(self._act_editor)
 
@@ -136,12 +139,33 @@ class MainWindow(QMainWindow):
         if mode == "tandem":
             self.editor_panel.show()
             self.grid_panel.show()
+            self._resize_panel(300, 620)
         elif mode == "library":
             self.editor_panel.hide()
             self.grid_panel.show()
+            self._resize_panel(300, 400)
         elif mode == "editor":
             self.editor_panel.show()
             self.grid_panel.hide()
+            self._resize_panel(300, 400)
+
+    def _resize_panel(self, w, h):
+        """Resize the native panel (or Qt window) smoothly."""
+        if self._native_panel and self._native_panel._panel:
+            try:
+                from Foundation import NSSize
+                panel = self._native_panel._panel
+                frame = panel.frame()
+                # Keep top-right corner fixed: adjust origin.y
+                old_h = frame.size.height
+                frame.origin.y += old_h - h
+                frame.size.width = w
+                frame.size.height = h
+                panel.setFrame_display_animate_(frame, True, True)
+            except Exception:
+                self.resize(w, h)
+        else:
+            self.resize(w, h)
 
     def _toggle_on_top(self, checked: bool):
         if self._native_panel:
@@ -303,11 +327,11 @@ def launch():
                 from PySide6.QtGui import QScreen
                 screen = QApplication.primaryScreen()
                 geo = screen.availableGeometry()
-                win.move(geo.right() - 290, geo.center().y() - 290)
+                win.move(geo.right() - 310, geo.center().y() - 200)
                 win.show()
                 app.processEvents()
 
-                native_panel = NativePanel(win, width=280, height=580)
+                native_panel = NativePanel(win, width=300, height=400)
                 native_panel.setup()
                 win._native_panel = native_panel
                 print("[CurveFlow] Native NSPanel active — will float over full-screen apps")

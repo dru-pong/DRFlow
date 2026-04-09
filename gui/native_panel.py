@@ -145,8 +145,8 @@ class NativePanel:
             pass
 
         # Min/max size
-        self._panel.setMinSize_(NSSize(220, 400))
-        self._panel.setMaxSize_(NSSize(360, 1200))
+        self._panel.setMinSize_(NSSize(220, 280))
+        self._panel.setMaxSize_(NSSize(400, 1200))
 
         # ── 4. Reparent Qt's content view into the NSPanel ──
         qt_content_view.retain()
