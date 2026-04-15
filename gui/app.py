@@ -327,7 +327,7 @@ def launch():
                 from PySide6.QtGui import QScreen
                 screen = QApplication.primaryScreen()
                 geo = screen.availableGeometry()
-                win.move(geo.right() - 310, geo.center().y() - 200)
+                win.move(geo.right() - 310, geo.center().y() - 229)
                 win.show()
                 app.processEvents()
 
