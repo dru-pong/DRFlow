@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QToolBar, QStatusBar, QLabel, QMessageBox,
 )
-from PySide6.QtCore import Qt, QTimer, QSize
+from PySide6.QtCore import Qt, QSize
 from PySide6.QtGui import QAction, QActionGroup, QIcon
 
 from core.resolve_bridge import ResolveBridge
@@ -56,18 +56,11 @@ class MainWindow(QMainWindow):
         # Toolbar
         self._build_toolbar()
 
-        # Status bar with timer
+        # Status bar
         self.status = QStatusBar()
         self.setStatusBar(self.status)
         self._status_label = QLabel("Not connected")
-        self._timer_label = QLabel("")
         self.status.addWidget(self._status_label, 1)
-        self.status.addPermanentWidget(self._timer_label)
-
-        # Timer for reselect countdown
-        self._countdown_timer = QTimer()
-        self._countdown_timer.setInterval(200)
-        self._countdown_timer.timeout.connect(self._update_timer)
 
         # Native panel ref (set by launch() on macOS)
         self._native_panel = None
@@ -79,8 +72,25 @@ class MainWindow(QMainWindow):
         # Connect to Resolve
         self._try_connect()
 
+        # Prevent all widgets from stealing keyboard focus from Resolve.
+        # This ensures spacebar/shortcuts still go to Resolve after clicking
+        # in CurveFlow. Spinboxes get ClickFocus so they can be edited when
+        # explicitly clicked, but release focus on Enter/Return.
+        self._set_no_focus_policy()
+
         # Start in editor view
         self._set_view("editor")
+
+    def _set_no_focus_policy(self):
+        """Set NoFocus on all widgets so keyboard input goes to Resolve.
+        Spinboxes get ClickFocus so users can still type values, but they
+        clear focus on Enter/Return so control returns to Resolve."""
+        from PySide6.QtWidgets import QAbstractButton, QComboBox, QAbstractSpinBox
+        for w in self.findChildren(QWidget):
+            if isinstance(w, QAbstractSpinBox):
+                w.setFocusPolicy(Qt.ClickFocus)
+            elif isinstance(w, (QAbstractButton, QComboBox)):
+                w.setFocusPolicy(Qt.NoFocus)
 
     # ── Toolbar ──────────────────────────────────────────────
 
@@ -219,27 +229,12 @@ class MainWindow(QMainWindow):
             self._status_label.setText("Not connected")
             return
 
-        if not self.bridge.can_apply_without_reselect:
-            try:
-                splines = self.bridge.get_selected_splines()
-                if not splines:
-                    self._status_label.setText("No splines found")
-                    return
-                self._status_label.setText(
-                    f"{len(splines)} spline(s) — '{preset.name}'"
-                )
-            except RuntimeError as e:
-                self._status_label.setText(str(e))
-                return
-        else:
-            self._status_label.setText(f"→ '{preset.name}'")
-
+        self._status_label.setText(f"→ '{preset.name}'")
         ok = self.bridge.apply_preset(preset)
         if ok:
             self._status_label.setText(f"Applied '{preset.name}'")
-            self._countdown_timer.start()
         else:
-            self._status_label.setText("Failed to apply")
+            self._status_label.setText("No splines found or failed to apply")
 
     def _on_drag_to_editor(self, index: int):
         preset = self.library.get(index)
@@ -256,37 +251,16 @@ class MainWindow(QMainWindow):
             self._status_label.setText("Not connected")
             return
 
-        if not self.bridge.can_apply_without_reselect:
-            try:
-                splines = self.bridge.get_selected_splines()
-                if not splines:
-                    self._status_label.setText("No splines found")
-                    return
-            except RuntimeError as e:
-                self._status_label.setText(str(e))
-                return
-
         ok = self.bridge.apply_preset(preset)
         if ok:
             self._status_label.setText("Applied editor curve")
-            self._countdown_timer.start()
         else:
-            self._status_label.setText("Failed to apply")
+            self._status_label.setText("No splines found or failed to apply")
 
     def _on_save_to_library(self, preset: CurvePreset):
         self.library.add(preset)
         self.grid_panel.refresh()
         self._status_label.setText(f"Saved '{preset.name}'")
-
-    # ── Timer ────────────────────────────────────────────────
-
-    def _update_timer(self):
-        remaining = self.bridge.reselect_time_remaining
-        if remaining > 0:
-            self._timer_label.setText(f"{remaining:.0f}s")
-        else:
-            self._timer_label.setText("")
-            self._countdown_timer.stop()
 
 
 def launch():

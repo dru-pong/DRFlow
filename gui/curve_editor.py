@@ -283,6 +283,9 @@ class CurveEditorPanel(QWidget):
         sp.setDecimals(2)
         sp.setValue(val)
         sp.setFixedWidth(52)
+        sp.setFocusPolicy(Qt.ClickFocus)
+        # Clear focus when user presses Enter so keyboard goes back to Resolve
+        sp.editingFinished.connect(lambda: sp.clearFocus())
         return sp
 
     def set_preset(self, preset: CurvePreset):

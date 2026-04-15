@@ -40,6 +40,23 @@ def set_accessory_app():
         print(f"[CurveFlow] Failed to set accessory policy: {e}")
 
 
+def _create_non_key_panel_class():
+    """Create an NSPanel subclass that never becomes the key window.
+    This ensures keyboard input (spacebar, shortcuts, etc.) always
+    stays with DaVinci Resolve even after clicking inside CurveFlow."""
+    import objc
+    from AppKit import NSPanel
+
+    class NonKeyPanel(NSPanel):
+        def canBecomeKeyWindow(self):
+            return False
+
+    return NonKeyPanel
+
+
+_NonKeyPanel = None
+
+
 class NativePanel:
     """
     Wraps a QMainWindow's content inside a native macOS NSPanel.
@@ -58,6 +75,10 @@ class NativePanel:
     def setup(self):
         """Create the NSPanel and move Qt's view into it.
         Call this AFTER qt_window.show() so the NSView exists."""
+        global _NonKeyPanel
+        if _NonKeyPanel is None:
+            _NonKeyPanel = _create_non_key_panel_class()
+
         import objc
         from AppKit import (
             NSPanel, NSApp, NSScreen,
@@ -104,7 +125,7 @@ class NativePanel:
             | NSWindowStyleMaskUtilityWindow
         )
 
-        self._panel = NSPanel.alloc().initWithContentRect_styleMask_backing_defer_(
+        self._panel = _NonKeyPanel.alloc().initWithContentRect_styleMask_backing_defer_(
             panel_rect,
             style,
             NSBackingStoreBuffered,
@@ -126,9 +147,6 @@ class NativePanel:
         #   canJoinAllSpaces      (1 << 0) — appear on every Space
         #   fullScreenAuxiliary   (1 << 8) — can join full-screen spaces
         self._panel.setCollectionBehavior_((1 << 0) | (1 << 8))
-
-        # Allow the panel to receive keyboard input when clicked
-        self._panel.setBecomesKeyOnlyIfNeeded_(True)
 
         # Visual styling — match Resolve's dark look
         self._panel.setTitlebarAppearsTransparent_(True)

@@ -24,7 +24,6 @@ KEY API NOTES:
 from __future__ import annotations
 import sys
 import os
-import time
 from dataclasses import dataclass
 from typing import List, Dict, Optional, Tuple, Any
 from pprint import pformat
@@ -380,8 +379,11 @@ def apply_preset_to_spline(
 ):
     """Apply a curve preset to one or more keyframe pairs on a spline.
 
-    Builds a single new keyframe table with all modified handles,
-    then writes it in one SetKeyFrames() call.
+    Builds a new keyframe table with all modified handles, then writes it.
+
+    For PolyPath displacement splines, Fusion silently rejects RH writes
+    on the first keyframe when the full table is written at once. Workaround:
+    write the first keyframe separately, then write the rest.
     """
     kfs = spline_info.keyframes
 
@@ -426,7 +428,17 @@ def apply_preset_to_spline(
     if debug:
         print(f"    Writing full table: {pformat(new_table)}")
 
-    spline_info.spline_tool.SetKeyFrames(new_table)
+    if spline_info.spline_type == "PolyPath":
+        # Fusion rejects RH writes on the first keyframe of a displacement
+        # spline when written alongside other keyframes. Write each keyframe
+        # individually so Fusion accepts all handle updates.
+        sorted_times = sorted(new_table.keys())
+        for ft in sorted_times:
+            if debug:
+                print(f"    Writing frame {ft} individually: {pformat(new_table[ft])}")
+            spline_info.spline_tool.SetKeyFrames({ft: new_table[ft]})
+    else:
+        spline_info.spline_tool.SetKeyFrames(new_table)
 
 
 def apply_preset_to_multiple_splines(
@@ -511,8 +523,6 @@ class ResolveBridge:
         self.resolve = None
         self.fusion = None
         self.comp = None
-        self._last_apply_time: float = 0.0
-        self._reselect_timeout: float = 15.0
         self._cached_splines: List[SplineInfo] = []
         self.debug: bool = False
         self.apply_mode: str = "playhead"  # "playhead" or "all"
@@ -534,37 +544,15 @@ class ResolveBridge:
         self.comp = get_current_comp(self.fusion)
 
     def get_selected_splines(self) -> List[SplineInfo]:
+        """Scan the selected tool(s) for animated inputs and cache the results."""
         self.refresh_comp()
         self._cached_splines = get_animated_inputs(self.comp, debug=self.debug)
-        self._last_apply_time = time.time()
         return self._cached_splines
 
     def dump_selected(self):
         """Debug: dump all inputs on selected tools."""
         self.refresh_comp()
         dump_tool_inputs(self.comp)
-
-    @property
-    def can_apply_without_reselect(self) -> bool:
-        if not self._cached_splines:
-            return False
-        return (time.time() - self._last_apply_time) < self._reselect_timeout
-
-    @property
-    def reselect_time_remaining(self) -> float:
-        if not self._cached_splines:
-            return 0.0
-        return max(0.0, self._reselect_timeout - (time.time() - self._last_apply_time))
-
-    def _refresh_spline_data(self):
-        """Re-read keyframe data from Resolve for all cached splines.
-        Keeps the same spline references but updates keyframe values
-        so we never write stale handle data."""
-        for sp in self._cached_splines:
-            kf_dict = sp.spline_tool.GetKeyFrames()
-            if kf_dict:
-                sp.raw_kf_data = kf_dict
-                sp.keyframes = _parse_bezier_keyframes(kf_dict)
 
     def _refresh_spline_data(self):
         """Re-read keyframe data from Resolve for all cached splines.
@@ -579,19 +567,21 @@ class ResolveBridge:
     def apply_preset(self, preset: CurvePreset) -> bool:
         """Apply a preset using the current apply_mode.
 
-        Re-reads keyframe data fresh each time so handles
-        are never stale, even within the 15-second reselect window.
+        Always re-scans the selected tool's inputs so there's no
+        stale cache window. Keyframe values are also refreshed.
         """
-        if not self.is_connected or not self._cached_splines:
+        if not self.is_connected:
             return False
         try:
             self.refresh_comp()
-            self._refresh_spline_data()
+            # Always re-scan inputs fresh — no timer gating
+            self._cached_splines = get_animated_inputs(self.comp, debug=self.debug)
+            if not self._cached_splines:
+                return False
             apply_preset_to_multiple_splines(
                 self.comp, self._cached_splines, preset,
                 mode=self.apply_mode, debug=self.debug
             )
-            self._last_apply_time = time.time()
             return True
         except Exception as e:
             print(f"[CurveFlow] Error applying preset: {e}")
@@ -608,6 +598,7 @@ class ResolveBridge:
             return False
         try:
             self.refresh_comp()
+            self._refresh_spline_data()
             sp = self._cached_splines[spline_idx]
             comp_locked = self.comp
             comp_locked.Lock()
@@ -617,7 +608,6 @@ class ResolveBridge:
                 )
             finally:
                 comp_locked.Unlock()
-            self._last_apply_time = time.time()
             return True
         except Exception as e:
             print(f"[CurveFlow] Error applying to pair: {e}")
