@@ -429,14 +429,19 @@ def apply_preset_to_spline(
         print(f"    Writing full table: {pformat(new_table)}")
 
     if spline_info.spline_type == "PolyPath":
-        # Fusion rejects RH writes on the first keyframe of a displacement
-        # spline when written alongside other keyframes. Write each keyframe
-        # individually so Fusion accepts all handle updates.
-        sorted_times = sorted(new_table.keys())
-        for ft in sorted_times:
+        # Fusion silently rejects RH writes on the first keyframe of a
+        # displacement spline when written as part of the full table.
+        # Strategy: write the full table first (sets everything except
+        # the first keyframe's RH), then patch just the first keyframe
+        # with a single-key SetKeyFrames() call which Fusion does accept.
+        spline_info.spline_tool.SetKeyFrames(new_table)
+
+        first_time = min(new_table.keys())
+        first_entry = new_table[first_time]
+        if "RH" in first_entry:
             if debug:
-                print(f"    Writing frame {ft} individually: {pformat(new_table[ft])}")
-            spline_info.spline_tool.SetKeyFrames({ft: new_table[ft]})
+                print(f"    Patching first keyframe RH at frame {first_time}: {pformat(first_entry)}")
+            spline_info.spline_tool.SetKeyFrames({first_time: first_entry})
     else:
         spline_info.spline_tool.SetKeyFrames(new_table)
 
@@ -564,22 +569,45 @@ class ResolveBridge:
                 sp.raw_kf_data = kf_dict
                 sp.keyframes = _parse_bezier_keyframes(kf_dict)
 
-    def apply_preset(self, preset: CurvePreset) -> bool:
+    def scan_splines(self) -> List[SplineInfo]:
+        """Scan selected tool(s) for animated inputs without applying anything.
+        Updates the cache and returns the discovered splines."""
+        if not self.is_connected:
+            return []
+        try:
+            self.refresh_comp()
+            self._cached_splines = get_animated_inputs(self.comp, debug=self.debug)
+            return self._cached_splines
+        except Exception as e:
+            print(f"[CurveFlow] Error scanning splines: {e}")
+            return []
+
+    def apply_preset(self, preset: CurvePreset, splines: Optional[List[SplineInfo]] = None) -> bool:
         """Apply a preset using the current apply_mode.
 
-        Always re-scans the selected tool's inputs so there's no
-        stale cache window. Keyframe values are also refreshed.
+        If splines is provided, applies only to those splines.
+        Otherwise applies to all cached splines (re-scanning first).
         """
         if not self.is_connected:
             return False
         try:
             self.refresh_comp()
-            # Always re-scan inputs fresh — no timer gating
-            self._cached_splines = get_animated_inputs(self.comp, debug=self.debug)
-            if not self._cached_splines:
+            if splines is None:
+                # No filter — re-scan and apply to all
+                self._cached_splines = get_animated_inputs(self.comp, debug=self.debug)
+                target_splines = self._cached_splines
+            else:
+                # Filtered — refresh keyframe data on the provided splines
+                target_splines = splines
+                for sp in target_splines:
+                    kf_dict = sp.spline_tool.GetKeyFrames()
+                    if kf_dict:
+                        sp.raw_kf_data = kf_dict
+                        sp.keyframes = _parse_bezier_keyframes(kf_dict)
+            if not target_splines:
                 return False
             apply_preset_to_multiple_splines(
-                self.comp, self._cached_splines, preset,
+                self.comp, target_splines, preset,
                 mode=self.apply_mode, debug=self.debug
             )
             return True

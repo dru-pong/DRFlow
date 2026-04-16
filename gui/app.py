@@ -19,6 +19,7 @@ from core.curve import CurvePreset
 
 from gui.preset_grid import PresetGridPanel
 from gui.curve_editor import CurveEditorPanel
+from gui.spline_selector import SplineSelectorPanel
 
 
 class MainWindow(QMainWindow):
@@ -37,12 +38,22 @@ class MainWindow(QMainWindow):
         # Panels
         self.grid_panel = PresetGridPanel(self.library)
         self.editor_panel = CurveEditorPanel(self._editor_preset)
+        self.spline_selector = SplineSelectorPanel()
 
         # Connections
         self.grid_panel.preset_clicked.connect(self._on_preset_clicked)
         self.grid_panel.preset_drag_to_editor.connect(self._on_drag_to_editor)
         self.editor_panel.apply_requested.connect(self._on_editor_apply)
         self.editor_panel.save_to_library.connect(self._on_save_to_library)
+        self.spline_selector.refresh_button.clicked.connect(self._on_scan_splines)
+
+        # Main content: spline selector on top, then splitter with editor/library
+        central = QWidget()
+        central_layout = QVBoxLayout(central)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+
+        central_layout.addWidget(self.spline_selector)
 
         # Splitter for tandem view (vertical stack)
         self.splitter = QSplitter(Qt.Vertical)
@@ -51,7 +62,9 @@ class MainWindow(QMainWindow):
         self.splitter.setStretchFactor(0, 2)
         self.splitter.setStretchFactor(1, 3)
 
-        self.setCentralWidget(self.splitter)
+        central_layout.addWidget(self.splitter, 1)
+
+        self.setCentralWidget(central)
 
         # Toolbar
         self._build_toolbar()
@@ -64,6 +77,7 @@ class MainWindow(QMainWindow):
 
         # Native panel ref (set by launch() on macOS)
         self._native_panel = None
+        self._ready = False  # suppress animated resizes until launch is complete
 
         # On non-macOS or if native panel fails, use Qt's on-top hint
         if sys.platform != "darwin":
@@ -146,21 +160,31 @@ class MainWindow(QMainWindow):
         tb.addAction(act_reconnect)
 
     def _set_view(self, mode: str):
+        self._current_view = mode
         if mode == "tandem":
             self.editor_panel.show()
             self.grid_panel.show()
-            self._resize_panel(300, 620)
         elif mode == "library":
             self.editor_panel.hide()
             self.grid_panel.show()
-            self._resize_panel(300, 400)
         elif mode == "editor":
             self.editor_panel.show()
             self.grid_panel.hide()
-            self._resize_panel(300, 400)
+        self._refresh_size()
+
+    def _refresh_size(self):
+        """Recalculate window height based on current view + selector content."""
+        mode = getattr(self, '_current_view', 'editor')
+        selector_h = self.spline_selector.sizeHint().height()
+        if mode == "tandem":
+            base = 640
+        else:
+            base = 420
+        self._resize_panel(300, base + selector_h)
 
     def _resize_panel(self, w, h):
-        """Resize the native panel (or Qt window) smoothly."""
+        """Resize the native panel (or Qt window).
+        Animates only after launch is complete (_ready flag)."""
         if self._native_panel and self._native_panel._panel:
             try:
                 from Foundation import NSSize
@@ -171,7 +195,7 @@ class MainWindow(QMainWindow):
                 frame.origin.y += old_h - h
                 frame.size.width = w
                 frame.size.height = h
-                panel.setFrame_display_animate_(frame, True, True)
+                panel.setFrame_display_animate_(frame, True, self._ready)
             except Exception:
                 self.resize(w, h)
         else:
@@ -215,8 +239,27 @@ class MainWindow(QMainWindow):
     def _try_connect(self):
         if self.bridge.connect():
             self._status_label.setText("Connected")
+            self._on_scan_splines()
         else:
             self._status_label.setText("Not connected")
+
+    def _on_scan_splines(self):
+        """Scan the selected tool for animated parameters and update the selector."""
+        if not self.bridge.is_connected:
+            self._status_label.setText("Not connected")
+            return
+        try:
+            splines = self.bridge.scan_splines()
+            self.spline_selector.set_splines(splines)
+            self._refresh_size()
+            if splines:
+                self._status_label.setText(f"Found {len(splines)} parameter(s)")
+            else:
+                self._status_label.setText("No animated parameters found")
+        except Exception as e:
+            self._status_label.setText(str(e))
+            self.spline_selector.set_splines([])
+            self._refresh_size()
 
     # ── Preset grid interactions ─────────────────────────────
 
@@ -229,12 +272,17 @@ class MainWindow(QMainWindow):
             self._status_label.setText("Not connected")
             return
 
+        selected = self.spline_selector.get_selected_splines()
+        if not selected:
+            self._status_label.setText("No parameters selected")
+            return
+
         self._status_label.setText(f"→ '{preset.name}'")
-        ok = self.bridge.apply_preset(preset)
+        ok = self.bridge.apply_preset(preset, splines=selected)
         if ok:
-            self._status_label.setText(f"Applied '{preset.name}'")
+            self._status_label.setText(f"Applied '{preset.name}' to {len(selected)} param(s)")
         else:
-            self._status_label.setText("No splines found or failed to apply")
+            self._status_label.setText("Failed to apply")
 
     def _on_drag_to_editor(self, index: int):
         preset = self.library.get(index)
@@ -251,11 +299,16 @@ class MainWindow(QMainWindow):
             self._status_label.setText("Not connected")
             return
 
-        ok = self.bridge.apply_preset(preset)
+        selected = self.spline_selector.get_selected_splines()
+        if not selected:
+            self._status_label.setText("No parameters selected")
+            return
+
+        ok = self.bridge.apply_preset(preset, splines=selected)
         if ok:
-            self._status_label.setText("Applied editor curve")
+            self._status_label.setText(f"Applied editor curve to {len(selected)} param(s)")
         else:
-            self._status_label.setText("No splines found or failed to apply")
+            self._status_label.setText("Failed to apply")
 
     def _on_save_to_library(self, preset: CurvePreset):
         self.library.add(preset)
@@ -292,22 +345,31 @@ def launch():
         try:
             from gui.native_panel import NativePanel, is_supported, set_accessory_app
             if is_supported():
-                # Set accessory activation policy — removes Dock icon
-                # but allows the window to join full-screen spaces
                 set_accessory_app()
 
-                # Position Qt window where the NSPanel will appear
-                # so if there's any flash, it's in the right spot
                 from PySide6.QtGui import QScreen
                 screen = QApplication.primaryScreen()
                 geo = screen.availableGeometry()
-                win.move(geo.right() - 310, geo.center().y() - 229)
+
+                # Calculate the correct size before showing anything
+                # by doing a layout pass on the hidden window
+                win.resize(300, 420)
+                app.processEvents()
+                win._refresh_size()
+                app.processEvents()
+                target_w = win.width()
+                target_h = win.height()
+
+                # Position Qt window exactly where the panel will be
+                win.move(geo.right() - target_w - 10, geo.center().y() - target_h // 2)
                 win.show()
                 app.processEvents()
 
-                native_panel = NativePanel(win, width=300, height=400)
+                # Create NSPanel at the already-correct size — no resize needed
+                native_panel = NativePanel(win, width=target_w, height=target_h)
                 native_panel.setup()
                 win._native_panel = native_panel
+
                 print("[CurveFlow] Native NSPanel active — will float over full-screen apps")
         except Exception as e:
             print(f"[CurveFlow] NSPanel setup failed, using Qt window: {e}")
@@ -317,6 +379,9 @@ def launch():
     if native_panel is None:
         win.setWindowFlag(Qt.WindowStaysOnTopHint, True)
         win.show()
+
+    # All setup done — enable animated resizes from now on
+    win._ready = True
 
     sys.exit(app.exec())
 

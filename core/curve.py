@@ -200,6 +200,12 @@ def map_curve_to_keyframes(
     lh_time = (preset.hx2 - 1.0) * dt
     lh_value = (preset.hy2 - 1.0) * dv
 
+    # Safety: RH time offset must point forward (≥ 0),
+    # LH time offset must point backward (≤ 0).
+    # Violations create looping splines that corrupt Fusion nodes.
+    rh_time = max(0.0, rh_time)
+    lh_time = min(0.0, lh_time)
+
     return {
         "start_rh": (rh_time, rh_value),
         "end_lh": (lh_time, lh_value),
