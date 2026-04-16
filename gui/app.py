@@ -10,7 +10,7 @@ from PySide6.QtWidgets import (
     QApplication, QMainWindow, QWidget, QVBoxLayout, QHBoxLayout,
     QSplitter, QToolBar, QStatusBar, QLabel, QMessageBox,
 )
-from PySide6.QtCore import Qt, QSize
+from PySide6.QtCore import Qt, QSize, QTimer
 from PySide6.QtGui import QAction, QActionGroup, QIcon
 
 from core.resolve_bridge import ResolveBridge
@@ -85,6 +85,13 @@ class MainWindow(QMainWindow):
 
         # Connect to Resolve
         self._try_connect()
+
+        # Poll for tool selection changes
+        self._last_tool_names: list = []
+        self._poll_timer = QTimer()
+        self._poll_timer.setInterval(800)
+        self._poll_timer.timeout.connect(self._poll_selection)
+        self._poll_timer.start()
 
         # Prevent all widgets from stealing keyboard focus from Resolve.
         # This ensures spacebar/shortcuts still go to Resolve after clicking
@@ -249,6 +256,7 @@ class MainWindow(QMainWindow):
             self._status_label.setText("Not connected")
             return
         try:
+            self._last_tool_names = self.bridge.get_selected_tool_names()
             splines = self.bridge.scan_splines()
             self.spline_selector.set_splines(splines)
             self._refresh_size()
@@ -260,6 +268,17 @@ class MainWindow(QMainWindow):
             self._status_label.setText(str(e))
             self.spline_selector.set_splines([])
             self._refresh_size()
+
+    def _poll_selection(self):
+        """Check if the selected tool changed and auto-refresh if so."""
+        if not self.bridge.is_connected:
+            return
+        try:
+            current = self.bridge.get_selected_tool_names()
+            if current != self._last_tool_names:
+                self._on_scan_splines()
+        except Exception:
+            pass
 
     # ── Preset grid interactions ─────────────────────────────
 

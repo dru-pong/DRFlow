@@ -548,6 +548,19 @@ class ResolveBridge:
             raise RuntimeError("Not connected to Resolve.")
         self.comp = get_current_comp(self.fusion)
 
+    def get_selected_tool_names(self) -> List[str]:
+        """Return names of currently selected tools (lightweight, no spline scan)."""
+        if not self.is_connected:
+            return []
+        try:
+            self.refresh_comp()
+            tools = self.comp.GetToolList(True)
+            if not tools:
+                return []
+            return [tools[idx].GetAttrs("TOOLS_Name") for idx in tools]
+        except Exception:
+            return []
+
     def get_selected_splines(self) -> List[SplineInfo]:
         """Scan the selected tool(s) for animated inputs and cache the results."""
         self.refresh_comp()
