@@ -161,6 +161,11 @@ class MainWindow(QMainWindow):
 
         tb.addSeparator()
 
+        act_copy = QAction("Copy", self)
+        act_copy.setToolTip("Copy easing under playhead from Resolve into editor")
+        act_copy.triggered.connect(self._on_copy_from_resolve)
+        tb.addAction(act_copy)
+
         act_reconnect = QAction("Re", self)
         act_reconnect.setToolTip("Reconnect to Resolve")
         act_reconnect.triggered.connect(self._try_connect)
@@ -333,6 +338,44 @@ class MainWindow(QMainWindow):
         self.library.add(preset)
         self.grid_panel.refresh()
         self._status_label.setText(f"Saved '{preset.name}'")
+
+    def _on_copy_from_resolve(self):
+        """Read the easing under the playhead from Resolve and load it
+        into the editor canvas. If the user has specific parameters
+        checked in the spline selector, prefer those; otherwise read
+        from any animated parameter on the selected tool."""
+        if not self.bridge.is_connected:
+            self._status_label.setText("Not connected")
+            return
+
+        # Match the same source as the apply direction: checked params first
+        selected = self.spline_selector.get_selected_splines()
+        splines = selected if selected else None
+
+        preset = self.bridge.extract_preset_at_playhead(
+            splines=splines, name="Copied"
+        )
+
+        if preset is None:
+            if not selected and not self.bridge._cached_splines:
+                self._status_label.setText("No animated parameters found")
+            else:
+                self._status_label.setText("Playhead not between two keyframes")
+            return
+
+        # Replace the editor's preset and refresh the canvas
+        self._editor_preset = preset
+        self.editor_panel.set_preset(preset)
+
+        # If we're in Lib-only view, switch to editor so the user can see it
+        if getattr(self, "_current_view", "editor") == "library":
+            self._act_editor.setChecked(True)
+            self._set_view("editor")
+
+        self._status_label.setText(
+            f"Copied  P1=({preset.hx1:.2f},{preset.hy1:.2f}) "
+            f"P2=({preset.hx2:.2f},{preset.hy2:.2f})"
+        )
 
 
 def launch():

@@ -210,3 +210,57 @@ def map_curve_to_keyframes(
         "start_rh": (rh_time, rh_value),
         "end_lh": (lh_time, lh_value),
     }
+
+
+def extract_preset_from_handles(
+    start_time: float,
+    end_time: float,
+    start_value: float,
+    end_value: float,
+    start_rh: Optional[Tuple[float, float]],
+    end_lh: Optional[Tuple[float, float]],
+    name: str = "Copied",
+) -> CurvePreset:
+    """Inverse of map_curve_to_keyframes — read Fusion handle offsets back
+    into a normalized (0-1) CurvePreset.
+
+    Given two keyframes and their handle offsets (RH on start, LH on end),
+    reconstructs the cubic-bezier control points P1=(hx1,hy1) and P2=(hx2,hy2)
+    in the same normalized space the rest of CurveFlow uses.
+
+    Math (inverse of map_curve_to_keyframes):
+        rh_time  = hx1 * dt           →  hx1 = rh_time / dt
+        rh_value = hy1 * dv           →  hy1 = rh_value / dv
+        lh_time  = (hx2 - 1) * dt     →  hx2 = lh_time / dt + 1
+        lh_value = (hy2 - 1) * dv     →  hy2 = lh_value / dv + 1
+
+    Edge cases:
+      - dv == 0 (flat segment): no meaningful y normalization. We fall back
+        to hy1=0, hy2=1 (linear in y), preserving x-timing if possible.
+      - dt == 0 (zero-length segment): degenerate; return Linear.
+      - Missing handles (None): treated as linear at that end.
+    """
+    dt = end_time - start_time
+    dv = end_value - start_value
+
+    if dt == 0:
+        return CurvePreset(name=name, hx1=0.0, hy1=0.0, hx2=1.0, hy2=1.0)
+
+    if start_rh is not None:
+        hx1 = start_rh[0] / dt
+        hy1 = start_rh[1] / dv if dv != 0 else 0.0
+    else:
+        hx1, hy1 = 0.0, 0.0
+
+    if end_lh is not None:
+        hx2 = end_lh[0] / dt + 1.0
+        hy2 = end_lh[1] / dv + 1.0 if dv != 0 else 1.0
+    else:
+        hx2, hy2 = 1.0, 1.0
+
+    # Clamp x to [0,1] — Fusion shouldn't produce out-of-range x handles
+    # for a valid spline, but guard against float drift.
+    hx1 = max(0.0, min(1.0, hx1))
+    hx2 = max(0.0, min(1.0, hx2))
+
+    return CurvePreset(name=name, hx1=hx1, hy1=hy1, hx2=hx2, hy2=hy2)

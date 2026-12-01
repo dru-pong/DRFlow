@@ -40,3 +40,8 @@ build/
 .vscode/
 .idea/
 *.log
+
+# CurveFlow backup copies
+*.bak
+*.editpage
+*.pre-editpage
